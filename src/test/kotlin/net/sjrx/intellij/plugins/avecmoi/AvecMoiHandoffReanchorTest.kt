@@ -1,11 +1,17 @@
 package net.sjrx.intellij.plugins.avecmoi
 
 import com.intellij.openapi.actionSystem.IdeActions
+import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.command.WriteCommandAction
 import com.intellij.openapi.components.service
+import com.intellij.openapi.editor.EditorFactory
+import com.intellij.openapi.fileEditor.impl.FileDocumentManagerBase
 import com.intellij.testFramework.PlatformTestUtil
 import com.intellij.testFramework.fixtures.TempDirTestFixture
 import com.intellij.testFramework.fixtures.impl.TempDirTestFixtureImpl
+import com.intellij.testFramework.LightVirtualFile
+import com.intellij.testFramework.LoggedErrorProcessor
+import java.util.concurrent.TimeUnit
 
 /**
  * A handoff survives its text being deleted and brought back (#41): select all, delete, undo must
@@ -131,5 +137,34 @@ class AvecMoiHandoffReanchorTest : AbstractAvecMoiTest() {
     // Verification — the file only has one line now, so that's where it lands
     assertEquals(1, lineOf(h))
     assertTrue("re-anchored", h.marker?.isValid == true)
+  }
+
+  fun testAnEditMadeWithoutTheReadLockLeavesHandoffsAlone() {
+    // Fixture Setup — a document like the reworked terminal's output: a light file behind it, and
+    // edited without any lock (it's driven from Dispatchers.UI, where the read lock is forbidden)
+    val h = openHandoffOnLine4()
+    val output = EditorFactory.getInstance().createDocument("$ ", false, true)
+    FileDocumentManagerBase.registerDocument(output, LightVirtualFile("terminal-output"))
+
+    // Exercise SUT — off the EDT and outside any read action, so read access isn't allowed. The
+    // platform's own document listeners object to this stand-in, so collect errors rather than fail.
+    val errors = mutableListOf<Throwable>()
+    LoggedErrorProcessor.executeWith<Throwable>(object : LoggedErrorProcessor() {
+      override fun processError(category: String, message: String, details: Array<String>, t: Throwable?): Set<Action> {
+        synchronized(errors) { errors += t ?: Throwable(message) }
+        return Action.NONE
+      }
+    }) {
+      ApplicationManager.getApplication().executeOnPooledThread { output.insertString(output.textLength, "ls\n") }
+        .get(10, TimeUnit.SECONDS)
+    }
+    settle()
+
+    // Verification — none of the errors came from our listener, and the handoff is untouched
+    val ours = errors.filter { e -> e.stackTrace.any { it.className.startsWith(AvecMoiRingService::class.java.name) } }
+    assertEquals(emptyList<Throwable>(), ours)
+    assertEquals("$ ls\n", output.text)
+    assertEquals(4, lineOf(h))
+    assertTrue("still anchored", h.marker?.isValid == true)
   }
 }
