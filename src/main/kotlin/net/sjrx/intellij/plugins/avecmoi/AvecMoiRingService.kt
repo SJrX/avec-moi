@@ -438,11 +438,13 @@ class AvecMoiRingService(private val project: Project) :
    * there (or on the last line, if the file is now shorter). Either transition redraws the notes,
    * whose inlays the deletion disposed. Idempotent; called at project startup.
    *
-   * The multicaster reports every document, including ones with no file behind them (the reworked
-   * terminal's output, consoles) that are edited on `Dispatchers.UI`, where taking the read lock is
-   * forbidden. Those are skipped before touching any marker: [RangeMarker.getDocument] may have to
-   * re-create a garbage-collected file document, and that takes the read lock. Handoff markers are
-   * only ever in file documents, so nothing is lost.
+   * The multicaster reports every document, including ones edited on `Dispatchers.UI` without any
+   * lock (the reworked terminal's output), where taking the read lock is forbidden. Those edits are
+   * skipped before touching any marker: [RangeMarker.getDocument] asserts read access, and may have
+   * to re-load a garbage-collected file document under the read lock. Checking for a file behind
+   * the document isn't enough (#72 tried that): the terminal's output document has a light virtual
+   * file. A handoff's document is a real file's, and those are only ever edited in a write action,
+   * so an edit made without read access can't be to one of ours and nothing is lost.
    */
   fun startTracking() {
     if (tracking) return
@@ -450,7 +452,7 @@ class AvecMoiRingService(private val project: Project) :
     EditorFactory.getInstance().eventMulticaster.addDocumentListener(
       object : DocumentListener {
         override fun beforeDocumentChange(event: DocumentEvent) {
-          if (!isFileDocument(event.document)) return
+          if (!canReadModel()) return
           for (h in allHandoffs()) {
             val m = h.marker ?: continue
             if (m.isValid && m.document === event.document) h.lastLine = m.document.getLineNumber(m.startOffset) + 1
@@ -458,7 +460,7 @@ class AvecMoiRingService(private val project: Project) :
         }
 
         override fun documentChanged(event: DocumentEvent) {
-          if (!isFileDocument(event.document)) return
+          if (!canReadModel()) return
           if (reanchor(event.document)) {
             // Not from inside the write action: listeners rebuild inlays and the tree.
             ApplicationManager.getApplication().invokeLater({ changed() }, project.disposed)
@@ -469,8 +471,8 @@ class AvecMoiRingService(private val project: Project) :
     )
   }
 
-  /** A plain user-data lookup — no lock — so it's safe on any dispatcher. */
-  private fun isFileDocument(doc: Document): Boolean = FileDocumentManager.getInstance().getFile(doc) != null
+  /** True under the write lock (any edit to a file document), false on `Dispatchers.UI`. Takes no lock. */
+  private fun canReadModel(): Boolean = ApplicationManager.getApplication().isReadAccessAllowed
 
   /** Every handoff in every session — markers exist for all of them, not just the active one. */
   private fun allHandoffs(): List<Handoff> = synchronized(this) { sessions.flatMap { it.handoffs + it.references } }
